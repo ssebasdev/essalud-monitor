@@ -1,0 +1,84 @@
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+export interface MockEsSaludRequest {
+  method: string;
+  path: string;
+  headers: http.IncomingHttpHeaders;
+  body: unknown;
+}
+
+export interface MockEsSaludResponse {
+  status?: number;
+  body?: unknown;
+  delayMs?: number;
+}
+
+export type MockEsSaludHandler = (
+  request: MockEsSaludRequest,
+) => MockEsSaludResponse | Promise<MockEsSaludResponse>;
+
+export interface MockEsSaludServer {
+  baseUrl: string;
+  requests: MockEsSaludRequest[];
+  close: () => Promise<void>;
+}
+
+export async function startMockEsSalud(
+  handler: MockEsSaludHandler,
+): Promise<MockEsSaludServer> {
+  const requests: MockEsSaludRequest[] = [];
+
+  const server = http.createServer((req, res) => {
+    let rawBody = '';
+    req.on('data', (chunk) => {
+      rawBody += String(chunk);
+    });
+    req.on('end', () => {
+      let parsedBody: unknown = null;
+      if (rawBody.trim() !== '') {
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          parsedBody = rawBody;
+        }
+      }
+      const record: MockEsSaludRequest = {
+        method: req.method ?? '',
+        path: req.url ?? '',
+        headers: req.headers,
+        body: parsedBody,
+      };
+      requests.push(record);
+
+      void Promise.resolve(handler(record))
+        .then(async (spec) => {
+          if (spec.delayMs && spec.delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, spec.delayMs));
+          }
+          res.statusCode = spec.status ?? 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify(spec.body ?? {}));
+        })
+        .catch(() => {
+          res.statusCode = 500;
+          res.end('{}');
+        });
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = (server.address() as AddressInfo).port;
+
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    requests,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections?.();
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
+}
